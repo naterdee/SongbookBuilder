@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Songbook Builder</title>
+<style>
+  body { font: 16px/1.45 system-ui, sans-serif; max-width: 640px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 1.5rem; }
+  textarea, input[type=text] { width: 100%; box-sizing: border-box; font: inherit; padding: 8px; }
+  button { font: inherit; padding: 6px 12px; cursor: pointer; }
+  ol { padding-left: 1.6em; }
+  li { margin: 6px 0; }
+  li span { display: inline-block; min-width: 55%; }
+  li button { padding: 2px 9px; margin-left: 4px; }
+  label.opt { display: inline-block; margin-right: 16px; }
+  #status { white-space: pre-wrap; font-weight: 600; }
+  #fallback { border: 1px solid #999; border-radius: 6px; padding: 0 12px 12px; }
+</style>
+</head>
+<body>
+<h1>Songbook Builder</h1>
+
+<p><label for="links">Paste songbase.life song links, one per line</label></p>
+<textarea id="links" rows="4" placeholder="https://songbase.life/123"></textarea>
+<p><button id="add">Add songs</button> <button id="clear">Clear list</button></p>
+<ol id="list"></ol>
+
+<p><label>Songbook title <input type="text" id="title" value="Songbook"></label></p>
+<p>
+  <label class="opt"><input type="checkbox" id="chords"> Include chords</label>
+  <label class="opt"><input type="checkbox" id="perPage"> One song per page</label>
+</p>
+<p><button id="build">Download .docx</button></p>
+<p id="status" role="status"></p>
+
+<div id="fallback" hidden>
+  <p>The song list couldn't be downloaded automatically. To load it by hand:</p>
+  <ol>
+    <li>Open <a href="https://songbase.life/api/v2/app_data" target="_blank" rel="noopener">the Songbase data page</a>.</li>
+    <li>Save it (Ctrl+S or ⌘S) as a .json file.</li>
+    <li>Choose that file here:</li>
+  </ol>
+  <input type="file" id="dataFile" accept=".json,.txt,application/json">
+</div>
+
+<script>
+"use strict";
+const API = "https://songbase.life/api/v2/app_data";
+const $ = id => document.getElementById(id);
+let songs = null;      // Map of id -> song
+let chosen = [];       // song ids, in songbook order
+
+function store(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {}
+}
+function recall(key, fallback) {
+  try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch (e) { return fallback; }
+}
+function say(text) { $("status").textContent = text; }
+
+function songId(link) {
+  link = link.trim().replace(/^[<"']+|[>"']+$/g, "");
+  if (/^\d+$/.test(link)) return Number(link);
+  let url;
+  try { url = new URL(link.includes("://") ? link : "https://" + link); } catch (e) { return null; }
+  if (!/^(www\.)?songbase\.life$/i.test(url.hostname)) return null;
+  const match = url.pathname.match(/^\/(?:(?:api\/v\d+\/)?songs?\/)?(\d+)\/?$/);
+  return match ? Number(match[1]) : null;
+}
+
+function useData(data) {
+  let list = data && data.songs;
+  if (list && !Array.isArray(list)) list = Object.values(list);
+  if (!list || !list.length || !("id" in list[0]) || !("lyrics" in list[0])) {
+    throw new Error("Songbase's data isn't in the expected shape. Top level: " +
+                    Object.keys(data || {}).slice(0, 10).join(", "));
+  }
+  songs = new Map(list.map(s => [Number(s.id), s]));
+}
+
+async function loadSongs() {
+  if (songs) return true;
+  say("Downloading the Songbase song list (a few MB)…");
+  try {
+    const response = await fetch(API);
+    if (!response.ok) throw new Error("Songbase answered " + response.status);
+    useData(await response.json());
+  } catch (e) {
+    $("fallback").hidden = false;
+    say("Download failed: " + e.message);
+    return false;
+  }
+  say("");
+  return true;
+}
+
+function render() {
+  $("list").replaceChildren(...chosen.map((id, i) => {
+    const li = document.createElement("li");
+    const name = document.createElement("span");
+    name.textContent = songs?.get(id)?.title || "Song " + id;
+    li.append(name);
+    const button = (label, title, action, disabled) => {
+      const b = document.createElement("button");
+      b.textContent = label;
+      b.title = title;
+      b.setAttribute("aria-label", title);
+      b.disabled = disabled;
+      b.onclick = () => { action(); save(); };
+      li.append(b);
+    };
+    const swap = j => [chosen[i], chosen[j]] = [chosen[j], chosen[i]];
+    button("↑", "Move up", () => swap(i - 1), i === 0);
+    button("↓", "Move down", () => swap(i + 1), i === chosen.length - 1);
+    button("✕", "Remove", () => chosen.splice(i, 1), false);
+    return li;
+  }));
+}
+function save() { store("chosen", chosen); render(); }
+
+async function addLinks() {
+  const lines = $("links").value.split(/\s+/).filter(Boolean);
+  if (!lines.length) return;
+  await loadSongs();   // titles are nice to have; links are kept either way
+  const rejected = [];
+  for (const line of lines) {
+    const id = songId(line);
+    if (id === null || (songs && !songs.has(id))) rejected.push(line);
+    else chosen.push(id);
+  }
+  $("links").value = rejected.join("\n");
+  save();
+  if (rejected.length) say("Not added (still in the box). Each needs to be a link to a single song.");
+  else if (songs) say("");
+}
+
+/* ---------- song text ---------- */
+function parse(lyrics) {
+  const stanzas = [];
+  let current = null, number = null;
+  for (const raw of lyrics.replace(/\r\n/g, "\n").split("\n")) {
+    const line = raw.trimEnd(), text = line.trim();
+    if (!text) { current = null; continue; }
+    if (/^\d+$/.test(text)) { number = text; current = null; continue; }
+    const comment = text.startsWith("#");
+    const chorus = line.startsWith("  ") && !comment;
+    if (!current || (!comment && current.chorus !== null && current.chorus !== chorus)) {
+      current = { number, chorus: null, lines: [] };
+      number = null;
+      stanzas.push(current);
+    }
+    if (!comment) current.chorus = chorus;
+    current.lines.push({ comment, text: comment ? text.replace(/^[# ]+/, "") : text });
+  }
+  return stanzas;
+}
+
+function splitChords(line) {
+  let chords = "", words = "", pos = 0;
+  for (const m of line.matchAll(/\[([^\]]*)\]/g)) {
+    words += line.slice(pos, m.index);
+    pos = m.index + m[0].length;
+    const gap = words.length - chords.length;
+    if (chords && gap < 1) words += " ".repeat(1 - gap);
+    chords = chords.padEnd(words.length) + m[1];
+  }
+  return [chords, words + line.slice(pos)];
+}
+
+/* ---------- .docx writing ---------- */
+const esc = s => String(s)
+  .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "")
+  .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+function para(text, o = {}) {
+  let p = "";
+  if (o.style) p += `<w:pStyle w:val="${o.style}"/>`;
+  if (o.keep) p += "<w:keepNext/>";
+  if (o.newPage) p += "<w:pageBreakBefore/>";
+  if (o.label) p += `<w:tabs><w:tab w:val="left" w:pos="${o.indent}"/></w:tabs>`;
+  if (o.after !== undefined) p += `<w:spacing w:after="${o.after}"/>`;
+  if (o.indent) p += `<w:ind w:left="${o.indent}"${o.label ? ' w:hanging="504"' : ""}/>`;
+  let r = "";
+  if (o.mono) r += '<w:rFonts w:ascii="Courier New" w:hAnsi="Courier New" w:cs="Courier New"/>';
+  if (o.italic) r += "<w:i/>";
+  if (o.mono) r += '<w:sz w:val="20"/>';
+  const run = t => `<w:r><w:rPr>${r}</w:rPr><w:t xml:space="preserve">${esc(t)}</w:t></w:r>`;
+  const label = o.label ? run(o.label) + "<w:r><w:tab/></w:r>" : "";
+  return `<w:p><w:pPr>${p}</w:pPr>${label}${run(text)}</w:p>`;
+}
+
+function body(list, title, chords, perPage) {
+  const out = [para(title, { style: "Title" }), para("Contents", { style: "Heading2" })];
+  list.forEach((s, i) => out.push(para(`${i + 1}.  ${s.title || "Untitled"}`)));
+  list.forEach((song, n) => {
+    out.push(para(`${n + 1}. ${song.title || "Untitled"}`,
+                  { style: "Heading1", newPage: n === 0 || perPage }));
+    for (const stanza of parse(song.lyrics || "")) {
+      const indent = stanza.chorus ? 1080 : 504;
+      const rows = [];
+      for (const { comment, text } of stanza.lines) {
+        if (comment) {
+          if (chords || !/capo/i.test(text)) rows.push({ text, italic: true });
+          continue;
+        }
+        const [above, words] = splitChords(text);
+        if (chords && above) rows.push({ text: above, mono: true, isChords: true });
+        if (words.trim()) rows.push({ text: words, mono: chords });
+      }
+      let number = stanza.number;
+      rows.forEach((row, i) => {
+        const last = i === rows.length - 1;
+        const o = { ...row, indent, keep: !last, after: last ? 200 : 0 };
+        if (number && !row.italic && !row.isChords) { o.label = number; number = null; }
+        out.push(para(row.text, o));
+      });
+    }
+  });
+  return out.join("");
+}
+
+const W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+const R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const CT = "application/vnd.openxmlformats-officedocument.wordprocessingml.";
+const head = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+
+function style(id, name, size, extra = "") {
+  return `<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${name}"/><w:basedOn w:val="Normal"/>` +
+    `<w:next w:val="Normal"/><w:pPr><w:keepNext/><w:spacing w:before="160" w:after="160"/>${extra}</w:pPr>` +
+    `<w:rPr><w:b/><w:sz w:val="${size}"/></w:rPr></w:style>`;
+}
+
+function docxFiles(documentBody) {
+  return {
+    "[Content_Types].xml": head +
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+      '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+      '<Default Extension="xml" ContentType="application/xml"/>' +
+      `<Override PartName="/word/document.xml" ContentType="${CT}document.main+xml"/>` +
+      `<Override PartName="/word/styles.xml" ContentType="${CT}styles+xml"/>` +
+      `<Override PartName="/word/footer1.xml" ContentType="${CT}footer+xml"/></Types>`,
+    "_rels/.rels": head +
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      `<Relationship Id="rId1" Type="${R}/officeDocument" Target="word/document.xml"/></Relationships>`,
+    "word/_rels/document.xml.rels": head +
+      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+      `<Relationship Id="rId1" Type="${R}/styles" Target="styles.xml"/>` +
+      `<Relationship Id="rId2" Type="${R}/footer" Target="footer1.xml"/></Relationships>`,
+    "word/styles.xml": head + `<w:styles ${W}><w:docDefaults><w:rPrDefault><w:rPr>` +
+      '<w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/><w:sz w:val="24"/></w:rPr></w:rPrDefault>' +
+      '<w:pPrDefault><w:pPr><w:spacing w:after="0"/></w:pPr></w:pPrDefault></w:docDefaults>' +
+      '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>' +
+      style("Title", "Title", 48) +
+      style("Heading1", "heading 1", 32, '<w:outlineLvl w:val="0"/>') +
+      style("Heading2", "heading 2", 28, '<w:outlineLvl w:val="1"/>') + "</w:styles>",
+    "word/footer1.xml": head + `<w:ftr ${W}><w:p><w:pPr><w:jc w:val="center"/></w:pPr>` +
+      '<w:fldSimple w:instr="PAGE"><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p></w:ftr>',
+    "word/document.xml": head + `<w:document ${W} xmlns:r="${R}"><w:body>${documentBody}` +
+      '<w:sectPr><w:footerReference w:type="default" r:id="rId2"/><w:pgSz w:w="12240" w:h="15840"/>' +
+      '<w:pgMar w:top="1296" w:right="1296" w:bottom="1296" w:left="1296" w:header="720" w:footer="720" w:gutter="0"/>' +
+      "</w:sectPr></w:body></w:document>"
+  };
+}
+
+/* A .docx is a zip file. This writes one without compression. */
+function crc32(bytes) {
+  let c = ~0;
+  for (const b of bytes) {
+    c ^= b;
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xEDB88320 & -(c & 1));
+  }
+  return ~c >>> 0;
+}
+function zip(files) {
+  const enc = new TextEncoder(), parts = [], directory = [];
+  let offset = 0;
+  const record = fields => {
+    const view = new DataView(new ArrayBuffer(fields.reduce((n, f) => n + f[0], 0)));
+    let at = 0;
+    for (const [size, value] of fields) {
+      view[size === 2 ? "setUint16" : "setUint32"](at, value, true);
+      at += size;
+    }
+    return new Uint8Array(view.buffer);
+  };
+  for (const [path, text] of Object.entries(files)) {
+    const name = enc.encode(path), data = enc.encode(text);
+    // flags, method, time, date (1 Jan 1980), crc, sizes, name length, extra length
+    const common = [[2, 0x0800], [2, 0], [2, 0], [2, 33], [4, crc32(data)],
+                    [4, data.length], [4, data.length], [2, name.length], [2, 0]];
+    const local = record([[4, 0x04034b50], [2, 20], ...common]);
+    directory.push(record([[4, 0x02014b50], [2, 20], [2, 20], ...common,
+                           [2, 0], [2, 0], [2, 0], [4, 0], [4, offset]]), name);
+    parts.push(local, name, data);
+    offset += local.length + name.length + data.length;
+  }
+  const size = directory.reduce((n, p) => n + p.length, 0), count = Object.keys(files).length;
+  const end = record([[4, 0x06054b50], [2, 0], [2, 0], [2, count], [2, count],
+                      [4, size], [4, offset], [2, 0]]);
+  return [...parts, ...directory, end];
+}
+
+async function download() {
+  if (!chosen.length) return say("Add at least one song first.");
+  if (!await loadSongs()) return;
+  render();
+  const list = chosen.map(id => songs.get(id)).filter(Boolean);
+  if (!list.length) return say("None of those song numbers were found.");
+  const title = $("title").value.trim() || "Songbook";
+  const files = docxFiles(body(list, title, $("chords").checked, $("perPage").checked));
+  const blob = new Blob(zip(files), {
+    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = title.replace(/[^\p{L}\p{N} ._-]/gu, "").trim().concat(".docx");
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  const missing = chosen.length - list.length;
+  say(`Built ${list.length} songs.` + (missing ? ` ${missing} not found.` : ""));
+}
+
+$("add").onclick = addLinks;
+$("clear").onclick = () => { chosen = []; save(); say(""); };
+$("build").onclick = download;
+$("title").value = recall("title", "Songbook");
+$("title").oninput = () => store("title", $("title").value);
+$("dataFile").onchange = async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  try {
+    useData(JSON.parse(await file.text()));
+    $("fallback").hidden = true;
+    render();
+    say("Song list loaded. Now add your links or download.");
+  } catch (e) {
+    say("Couldn't read that file: " + e.message);
+  }
+};
+chosen = recall("chosen", []);
+render();
+</script>
+</body>
+</html>
